@@ -1,150 +1,91 @@
-from collections import Counter
 from typing import List, Dict, Tuple, Optional
-import re
+from modules.word_freq_counter import WordFreqCounter
+from modules.merge_learner import MergeLearner
+from modules.tokenizer import Tokenizer
+from modules.oov_handler import OOVHandler
+from modules.codec import Codec
+from modules.vocab_manager import VocabManager
 
 
 class BPETokenizer:
     def __init__(self):
-        self.vocab: Dict[int, str] = {}
-        self.merges: Dict[Tuple[str, str], str] = {}
-        self.token_to_id: Dict[str, int] = {}
+        self.word_freq_counter = WordFreqCounter()
+        self.merge_learner = MergeLearner()
+        
         self.unknown_token = "<UNK>"
         self.pad_token = "<PAD>"
         self.bos_token = "<BOS>"
         self.eos_token = "<EOS>"
-
-    def _pre_tokenize(self, text: str) -> List[str]:
-        text = text.lower()
-        words = re.findall(r'\w+|[^\w\s]', text)
-        words = [word for word in words if word.strip()]
-        return words
-
-    def _word_to_bytes(self, word: str) -> List[str]:
-        return list(word)
-
-    def _get_pair_counts(self, word_freqs: Dict[Tuple[str, ...], int]) -> Counter:
-        pair_counts = Counter()
-        for symbols, freq in word_freqs.items():
-            if len(symbols) < 2:
-                continue
-            for i in range(len(symbols) - 1):
-                pair = (symbols[i], symbols[i + 1])
-                pair_counts[pair] += freq
-        return pair_counts
-
-    def _merge_pair(self, word_freqs: Dict[Tuple[str, ...], int], pair: Tuple[str, str]) -> Dict[Tuple[str, ...], int]:
-        new_word_freqs = {}
-        for symbols, freq in word_freqs.items():
-            new_symbols = []
-            i = 0
-            while i < len(symbols):
-                if i < len(symbols) - 1 and symbols[i] == pair[0] and symbols[i + 1] == pair[1]:
-                    new_symbols.append(pair[0] + pair[1])
-                    i += 2
-                else:
-                    new_symbols.append(symbols[i])
-                    i += 1
-            new_word_freqs[tuple(new_symbols)] = freq
-        return new_word_freqs
-
-    def _build_initial_vocab(self, corpus: List[str]) -> None:
-        special_tokens = [self.pad_token, self.unknown_token, self.bos_token, self.eos_token]
         
-        all_chars = set()
-        for text in corpus:
-            for char in text.lower():
-                all_chars.add(char)
+        self.vocab_manager = VocabManager(
+            unknown_token=self.unknown_token,
+            pad_token=self.pad_token,
+            bos_token=self.bos_token,
+            eos_token=self.eos_token
+        )
         
-        vocab_list = special_tokens + sorted(list(all_chars))
+        self._tokenizer: Optional[Tokenizer] = None
+        self._oov_handler: Optional[OOVHandler] = None
+        self._codec: Optional[Codec] = None
+
+    def _init_components(self):
+        self._tokenizer = Tokenizer(
+            word_freq_counter=self.word_freq_counter,
+            merges=self.vocab_manager.merges,
+            token_to_id=self.vocab_manager.token_to_id,
+            vocab=self.vocab_manager.vocab,
+            unknown_token=self.unknown_token,
+            bos_token=self.bos_token,
+            eos_token=self.eos_token
+        )
         
-        self.vocab = {idx: token for idx, token in enumerate(vocab_list)}
-        self.token_to_id = {token: idx for idx, token in enumerate(vocab_list)}
+        self._oov_handler = OOVHandler(
+            word_freq_counter=self.word_freq_counter,
+            merges=self.vocab_manager.merges,
+            token_to_id=self.vocab_manager.token_to_id,
+            unknown_token=self.unknown_token
+        )
+        
+        self._codec = Codec(
+            vocab=self.vocab_manager.vocab,
+            token_to_id=self.vocab_manager.token_to_id,
+            unknown_token=self.unknown_token,
+            pad_token=self.pad_token,
+            bos_token=self.bos_token,
+            eos_token=self.eos_token
+        )
 
     def train(self, corpus: List[str], num_merges: int = 100, verbose: bool = False) -> None:
-        self._build_initial_vocab(corpus)
+        self.vocab_manager.build_initial_vocab(corpus)
         
-        word_freqs = Counter()
-        for text in corpus:
-            words = self._pre_tokenize(text)
-            for word in words:
-                word_freqs[word] += 1
+        word_freqs = self.word_freq_counter.count_word_freqs(corpus)
+        byte_word_freqs = self.word_freq_counter.convert_to_byte_tuples(word_freqs)
         
-        byte_word_freqs = {}
-        for word, freq in word_freqs.items():
-            byte_tuple = tuple(self._word_to_bytes(word))
-            byte_word_freqs[byte_tuple] = freq
+        self.vocab_manager.merges = self.merge_learner.learn_merges(
+            byte_word_freqs=byte_word_freqs,
+            num_merges=num_merges,
+            verbose=verbose
+        )
         
-        self.merges = {}
+        for pair, merged_token in self.vocab_manager.merges.items():
+            if merged_token not in self.vocab_manager.token_to_id:
+                self.vocab_manager.add_new_token(merged_token)
         
-        for i in range(num_merges):
-            pair_counts = self._get_pair_counts(byte_word_freqs)
-            if not pair_counts:
-                if verbose:
-                    print(f"No more pairs to merge after {i} iterations")
-                break
-            
-            best_pair = max(pair_counts.keys(), key=lambda p: pair_counts[p])
-            merged_token = best_pair[0] + best_pair[1]
-            
-            self.merges[best_pair] = merged_token
-            
-            if merged_token not in self.token_to_id:
-                new_id = len(self.vocab)
-                self.vocab[new_id] = merged_token
-                self.token_to_id[merged_token] = new_id
-            
-            byte_word_freqs = self._merge_pair(byte_word_freqs, best_pair)
-            
-            if verbose and (i + 1) % 10 == 0:
-                print(f"Merge {i + 1}: {best_pair} -> {merged_token} (count: {pair_counts[best_pair]})")
-
-    def _tokenize_word(self, word: str) -> List[str]:
-        if not word:
-            return []
-        
-        symbols = self._word_to_bytes(word)
-        
-        if len(symbols) == 1:
-            if symbols[0] in self.token_to_id:
-                return [symbols[0]]
-            else:
-                return [self.unknown_token]
-        
-        while len(symbols) > 1:
-            pairs = []
-            for i in range(len(symbols) - 1):
-                pair = (symbols[i], symbols[i + 1])
-                if pair in self.merges:
-                    pairs.append((pair, i))
-            
-            if not pairs:
-                break
-            
-            best_pair = min(pairs, key=lambda x: list(self.merges.keys()).index(x[0]))
-            
-            pair, idx = best_pair
-            merged = self.merges[pair]
-            symbols = symbols[:idx] + [merged] + symbols[idx + 2:]
-        
-        result = []
-        for symbol in symbols:
-            if symbol in self.token_to_id:
-                result.append(symbol)
-            else:
-                for char in symbol:
-                    if char in self.token_to_id:
-                        result.append(char)
-                    else:
-                        result.append(self.unknown_token)
-        
-        return result
+        self._init_components()
 
     def tokenize(self, text: str, add_bos: bool = False, add_eos: bool = False) -> List[str]:
-        words = self._pre_tokenize(text)
+        if self._tokenizer is None:
+            self._init_components()
+        
+        if self._oov_handler is None:
+            self._init_components()
+        
+        words = self.word_freq_counter.pre_tokenize(text)
         
         tokens = []
         for word in words:
-            tokens.extend(self._tokenize_word(word))
+            word_tokens = self._oov_handler.tokenize_word_with_oov(word)
+            tokens.extend(word_tokens)
         
         if add_bos:
             tokens = [self.bos_token] + tokens
@@ -155,38 +96,39 @@ class BPETokenizer:
 
     def encode(self, text: str, add_bos: bool = False, add_eos: bool = False) -> List[int]:
         tokens = self.tokenize(text, add_bos, add_eos)
-        return [self.token_to_id.get(token, self.token_to_id[self.unknown_token]) for token in tokens]
+        
+        if self._codec is None:
+            self._init_components()
+        
+        return self._codec.encode(tokens)
 
     def decode(self, ids: List[int], skip_special_tokens: bool = True) -> str:
-        tokens = []
-        for id in ids:
-            token = self.vocab.get(id, self.unknown_token)
-            if skip_special_tokens and token in [self.pad_token, self.unknown_token, self.bos_token, self.eos_token]:
-                continue
-            tokens.append(token)
-        return ''.join(tokens)
+        if self._codec is None:
+            self._init_components()
+        
+        return self._codec.decode(ids, skip_special_tokens)
 
     def get_vocab_size(self) -> int:
-        return len(self.vocab)
+        return self.vocab_manager.get_vocab_size()
 
     def save_vocab(self, filepath: str) -> None:
-        import json
-        data = {
-            'vocab': self.vocab,
-            'merges': {str(k): v for k, v in self.merges.items()},
-            'token_to_id': self.token_to_id
-        }
-        with open(filepath, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        self.vocab_manager.save_vocab(filepath)
 
     def load_vocab(self, filepath: str) -> None:
-        import json
-        with open(filepath, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        
-        self.vocab = {int(k): v for k, v in data['vocab'].items()}
-        self.merges = {tuple(eval(k)): v for k, v in data['merges'].items()}
-        self.token_to_id = data['token_to_id']
+        self.vocab_manager.load_vocab(filepath)
+        self._init_components()
+
+    @property
+    def vocab(self) -> Dict[int, str]:
+        return self.vocab_manager.vocab
+
+    @property
+    def merges(self) -> Dict[Tuple[str, str], str]:
+        return self.vocab_manager.merges
+
+    @property
+    def token_to_id(self) -> Dict[str, int]:
+        return self.vocab_manager.token_to_id
 
 
 def train_example():
